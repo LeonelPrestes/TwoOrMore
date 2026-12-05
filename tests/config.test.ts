@@ -17,6 +17,7 @@ test('ambiente aplica padrões e converte números usados pelo servidor', () => 
   assert.equal(config.JWT_ACCESS_TOKEN_TTL_SECONDS, 1200)
   assert.equal(config.REFRESH_TOKEN_TTL_DAYS, 7)
   assert.equal(config.HOST, '127.0.0.1')
+  assert.deepEqual(config.TRUSTED_PROXIES, [])
   assert.ok(config.CORS_ORIGINS.includes('http://localhost:5173'))
 })
 
@@ -60,6 +61,33 @@ test('CORS exige origens exatas e HTTPS em produção', () => {
     CORS_ORIGINS: 'https://app.example.com, https://admin.example.com',
   })
   assert.deepEqual(config.CORS_ORIGINS, ['https://app.example.com', 'https://admin.example.com'])
+})
+
+test('proxies confiáveis aceitam somente IPs e CIDRs explícitos e ficam desativados por padrão', () => {
+  for (const value of [undefined, '', '   ']) {
+    assert.deepEqual(loadEnv({ ...fixture, TRUSTED_PROXIES: value }).TRUSTED_PROXIES, [])
+  }
+  const values = ['172.29.240.3', '172.29.240.2/32', '10.20.30.0/24', '::1', '2001:db8::/64', '::ffff:172.29.240.3']
+  const config = loadEnv({ ...fixture, TRUSTED_PROXIES: ` ${values.join(', ')} ` })
+  assert.deepEqual(config.TRUSTED_PROXIES, values)
+})
+
+test('proxies genéricos, CIDRs inválidos e listas ambíguas falham sem expor valores', () => {
+  for (const value of [
+    'true', 'false', '*', '2', 'loopback', 'localhost', 'https://proxy-secret.invalid',
+    '0.0.0.0/0', '::/0', '172.29.240.3/33', '2001:db8::/129',
+    '172.29.240.3/-1', '172.29.240.3/1.5', '172.29.240.3/24/8',
+    '172.29.240.3/255.255.255.0', '172.29.240.3/', '172.29.240.3/01',
+    '999.1.1.1', '[::1]', 'fe80::1%eth0', '172.29.240.3,', ',172.29.240.3',
+  ]) {
+    assert.throws(() => loadEnv({ ...fixture, TRUSTED_PROXIES: value }), (error: unknown) => {
+      assert.ok(error instanceof Error)
+      assert.match(error.message, /TRUSTED_PROXIES/)
+      assert.match(error.message, /\.env\.example/)
+      assert.doesNotMatch(error.message, /proxy-secret|172\.29|2001:|999\.1|eth0/)
+      return true
+    })
+  }
 })
 
 test('e-mail transacional é opcional e exige chave e remetente juntos', () => {

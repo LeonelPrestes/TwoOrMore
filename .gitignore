@@ -11,6 +11,12 @@ coverage/
 npm-debug.log*
 /back.zip
 /tmp/
+/deploy/environments/
+/deploy/backups/
+/deploy/images.env
+/deploy/.env
+/deploy/tls.caddy
+/deploy/bundles/
 
 .DS_Store
 Thumbs.debug

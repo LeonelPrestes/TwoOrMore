@@ -1,0 +1,22 @@
+groups:
+  - name: twoormore-availability
+    rules:
+      - alert: ApplicationUnavailable
+        expr: probe_success{job="application-probes"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 'Endpoint indisponível: {{ $labels.instance }}'
+          description: 'A sonda de disponibilidade falhou por pelo menos um minuto.'
+      - alert: ApplicationProbeSlow
+        expr: probe_duration_seconds{job="application-probes"} > 2
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Resposta lenta: {{ $labels.instance }}'
+      - alert: MonitoringTargetMissing
+        expr: up{job="application-probes"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: 'A coleta de métricas das sondas parou.'

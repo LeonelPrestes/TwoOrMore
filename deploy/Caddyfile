@@ -1,0 +1,14 @@
+{$APP_DOMAIN} {
+  import /etc/caddy/tls.caddy
+  encode zstd gzip
+  header {
+    Strict-Transport-Security "max-age=31536000"
+    -Server
+  }
+  reverse_proxy web:8080 {
+    header_up Host {http.request.hostport}
+    header_up X-Forwarded-For {http.request.remote.host}
+    header_up X-Forwarded-Proto https
+    header_up X-Forwarded-Host {http.request.hostport}
+  }
+}

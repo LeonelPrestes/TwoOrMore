@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto'
 import { test, type TestContext } from 'node:test'
 import { z } from 'zod'
 import { buildApp } from '../src/app.js'
-import { loadEnv } from '../src/config/env.js'
+import { loadEnv, type Env } from '../src/config/env.js'
 import { createInfrastructure } from '../src/lib/infrastructure.js'
 import { bootstrapPrincipal, createBootstrapAuthRepository } from './helpers/auth-memory.js'
 
@@ -16,13 +16,24 @@ const config = loadEnv({
   CORS_ORIGINS: 'http://localhost:5173',
 })
 
-async function createApp(t: TestContext, check: () => Promise<void> = async () => {}) {
+async function createApp(t: TestContext, check: () => Promise<void> = async () => {}, appConfig: Env = config) {
   const app = await buildApp({
-    config,
-    infrastructure: { ...createInfrastructure(config), check },
+    config: appConfig,
+    infrastructure: { ...createInfrastructure(appConfig), check },
     authRepository: createBootstrapAuthRepository(),
   })
   t.after(() => app.close())
+  return app
+}
+
+async function createProxyApp(t: TestContext, proxies: string[] = []) {
+  const app = await createApp(t, async () => {}, { ...config, TRUSTED_PROXIES: proxies })
+  app.get('/test/proxy', async (request) => ({
+    ip: request.ip,
+    ips: request.ips,
+    protocol: request.protocol,
+    host: request.host,
+  }))
   return app
 }
 
@@ -42,6 +53,80 @@ test('liveness funciona sem acessar PostgreSQL ou Redis', async (t) => {
   assert.equal(response.statusCode, 200)
   assert.deepEqual(response.json(), { status: 'ok' })
   assert.equal(checks, 0)
+})
+
+test('sem proxy confiável, headers encaminhados não alteram IP, host ou protocolo', async (t) => {
+  const app = await createProxyApp(t)
+  const response = await app.inject({
+    method: 'GET', url: '/test/proxy', remoteAddress: '203.0.113.44',
+    headers: {
+      host: 'api.internal:3333',
+      'x-forwarded-for': '198.51.100.23, 172.29.240.2',
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'forged.example',
+    },
+  })
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), { ip: '203.0.113.44', protocol: 'http', host: 'api.internal:3333' })
+})
+
+test('cadeia web e gateway confiáveis preserva IP público e HTTPS do cliente', async (t) => {
+  const app = await createProxyApp(t, ['172.29.240.3', '172.29.240.2'])
+  const response = await app.inject({
+    method: 'GET', url: '/test/proxy', remoteAddress: '172.29.240.3',
+    headers: {
+      host: 'web.internal',
+      'x-forwarded-for': '198.51.100.23, 172.29.240.2',
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'app.example.com',
+    },
+  })
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), {
+    ip: '198.51.100.23', ips: ['172.29.240.3', '172.29.240.2', '198.51.100.23'],
+    protocol: 'https', host: 'app.example.com',
+  })
+})
+
+test('peer fora da lista não pode forjar headers mesmo com proxies confiáveis na cadeia', async (t) => {
+  const app = await createProxyApp(t, ['172.29.240.3', '172.29.240.2'])
+  const response = await app.inject({
+    method: 'GET', url: '/test/proxy', remoteAddress: '203.0.113.44',
+    headers: {
+      host: 'api.internal:3333',
+      'x-forwarded-for': '198.51.100.23, 172.29.240.2',
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'forged.example',
+    },
+  })
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.json(), {
+    ip: '203.0.113.44', ips: ['203.0.113.44'], protocol: 'http', host: 'api.internal:3333',
+  })
+})
+
+test('requisição direta ao web para no primeiro IP não confiável e ignora XFF anterior forjado', async (t) => {
+  const app = await createProxyApp(t, ['172.29.240.3', '172.29.240.2'])
+  const response = await app.inject({
+    method: 'GET', url: '/test/proxy', remoteAddress: '172.29.240.3',
+    headers: { 'x-forwarded-for': '198.51.100.99, 203.0.113.70' },
+  })
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.json().ip, '203.0.113.70')
+  assert.deepEqual(response.json().ips, ['172.29.240.3', '203.0.113.70'])
+})
+
+test('CIDRs IPv4/IPv6 e peers IPv4 mapeados são reconhecidos como proxies explícitos', async (t) => {
+  const app = await createProxyApp(t, ['10.20.30.0/24', '2001:db8:1::/64'])
+  for (const remoteAddress of ['10.20.30.5', '::ffff:10.20.30.5', '2001:db8:1::3']) {
+    const response = await app.inject({
+      method: 'GET', url: '/test/proxy', remoteAddress,
+      headers: { 'x-forwarded-for': '198.51.100.23', 'x-forwarded-proto': 'https' },
+    })
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.json().ip, '198.51.100.23')
+    assert.equal(response.json().protocol, 'https')
+  }
 })
 
 test('readiness consulta as dependências e desabilita cache', async (t) => {

@@ -1,0 +1,185 @@
+name: twoormore-${DEPLOY_ENV:?Set DEPLOY_ENV}
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '3'
+
+services:
+  db:
+    image: ${POSTGRES_IMAGE:-postgis/postgis:16-3.4-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: bootstrap_admin
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?Set DB_ADMIN_PASSWORD}
+      POSTGRES_DB: ${DB_NAME:-twoormore}
+      APP_DB_USER: ${DB_USER:-twoormore}
+      APP_DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+      MIGRATION_DB_USER: ${MIGRATION_USER:-twoormore_migrator}
+      MIGRATION_DB_PASSWORD: ${MIGRATION_PASSWORD:?Set MIGRATION_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init-app.sh:/docker-entrypoint-initdb.d/20-init-app.sh:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [data]
+    logging: *logging
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7-bookworm}
+    user: '999:999'
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+    command: ['/bin/sh', '-ec', 'umask 077; printf "appendonly yes\ndir /data\nrequirepass %s\n" "$${REDIS_PASSWORD}" > /tmp/redis.conf; exec redis-server /tmp/redis.conf']
+    read_only: true
+    tmpfs: [/tmp]
+    volumes: [redis_data:/data]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ['CMD-SHELL', 'REDISCLI_AUTH="$${REDIS_PASSWORD}" redis-cli ping | grep -q PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [data]
+    logging: *logging
+
+  api:
+    image: ${API_IMAGE:?Set API_IMAGE in images.env}
+    restart: unless-stopped
+    init: true
+    environment: &api-environment
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3333
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgresql://${DB_USER:-twoormore}:${DB_PASSWORD:?}@db:5432/${DB_NAME:-twoormore}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/0
+      CORS_ORIGINS: ${APP_ORIGIN:?Set exact HTTPS APP_ORIGIN}
+      TRUSTED_PROXIES: ${GATEWAY_IP:?Set GATEWAY_IP},${WEB_IP:?Set WEB_IP}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+      JWT_ACCESS_TOKEN_TTL_SECONDS: 900
+      REFRESH_TOKEN_TTL_DAYS: 7
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    networks: [application, data]
+    logging: *logging
+
+  migrate:
+    image: ${MIGRATION_IMAGE:?Set MIGRATION_IMAGE in images.env}
+    profiles: [ops]
+    environment:
+      <<: *api-environment
+      DATABASE_URL: postgresql://${MIGRATION_USER:-twoormore_migrator}:${MIGRATION_PASSWORD:?}@db:5432/${DB_NAME:-twoormore}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [data]
+    logging: *logging
+
+  web:
+    image: ${WEB_IMAGE:?Set WEB_IMAGE in images.env}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports: ['127.0.0.1:${WEB_PORT:-18080}:8080']
+    depends_on:
+      api: {condition: service_healthy}
+    networks:
+      application:
+        ipv4_address: ${WEB_IP:?Set WEB_IP}
+    logging: *logging
+
+  gateway:
+    image: ${CADDY_IMAGE:-caddy:2.11.9-alpine}
+    profiles: [edge]
+    restart: unless-stopped
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN}
+    ports:
+      - '${EDGE_BIND:-0.0.0.0}:${HTTP_PORT:-80}:80'
+      - '${EDGE_BIND:-0.0.0.0}:${HTTPS_PORT:-443}:443'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${RUNTIME_DIR:-.}/tls.caddy:/etc/caddy/tls.caddy:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web: {condition: service_healthy}
+    networks:
+      application:
+        ipv4_address: ${GATEWAY_IP:?Set GATEWAY_IP}
+    logging: *logging
+
+  blackbox:
+    image: ${BLACKBOX_IMAGE:-prom/blackbox-exporter:v0.29.1}
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: ['--config.file=/etc/blackbox/config.yml']
+    volumes: ['./monitoring/blackbox.yml:/etc/blackbox/config.yml:ro']
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [application]
+    logging: *logging
+
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v3.16.0}
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: ['--config.file=/etc/prometheus/prometheus.yml', '--storage.tsdb.path=/prometheus', '--storage.tsdb.retention.time=15d']
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports: ['127.0.0.1:${PROMETHEUS_PORT:-19090}:9090']
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [application, monitoring]
+    logging: *logging
+
+  alertmanager:
+    image: ${ALERTMANAGER_IMAGE:-prom/alertmanager:v0.35.1}
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: ['--config.file=/etc/alertmanager/alertmanager.yml', '--storage.path=/alertmanager', '--cluster.listen-address=']
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports: ['127.0.0.1:${ALERTMANAGER_PORT:-19093}:9093']
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [monitoring]
+    logging: *logging
+
+networks:
+  application:
+    ipam:
+      config:
+        - subnet: ${APPLICATION_SUBNET:?Set APPLICATION_SUBNET}
+          ip_range: ${APPLICATION_DYNAMIC_RANGE:?Set APPLICATION_DYNAMIC_RANGE}
+  data: {internal: true}
+  monitoring: {internal: true}
+
+volumes:
+  postgres_data: {}
+  redis_data: {}
+  caddy_data: {}
+  caddy_config: {}
+  prometheus_data: {}
+  alertmanager_data: {}

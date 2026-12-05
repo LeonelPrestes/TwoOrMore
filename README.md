@@ -1,5 +1,7 @@
 # TwoOrMore — backend
 
+Infraestrutura da S4: [instalação, ambientes, CI/CD, monitoramento e backup](deploy/OPERATIONS.md). A modelagem e os fornecedores ficam em [docs/architecture](docs/architecture/README.md).
+
 API em Fastify, TypeScript, Zod, Drizzle, PostgreSQL/PostGIS e Redis, com cadastro, login por senha, JWT, renovação e encerramento de sessão. Verificação de e-mail e 2FA ficam para a próxima etapa.
 
 ## Executar localmente

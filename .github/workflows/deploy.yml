@@ -1,0 +1,88 @@
+name: Backend deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      revision:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to update
+        required: true
+        type: choice
+        options: [staging, production]
+        default: staging
+      revision:
+        description: Full 40-character commit SHA already published by Backend CI
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: backend-deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy immutable API revision
+    if: github.ref == 'refs/heads/main' && (inputs.environment != 'production' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate release and connection settings
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+          REVISION: ${{ inputs.revision }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_ENVIRONMENT" =~ ^(staging|production)$ ]] || { echo 'Invalid environment.' >&2; exit 1; }
+          [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]] || { echo 'A full lowercase commit SHA is required.' >&2; exit 1; }
+          git cat-file -e "$REVISION^{commit}"
+          git merge-base --is-ancestor "$REVISION" origin/main || { echo 'Revision must belong to main.' >&2; exit 1; }
+          [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] || { echo 'Configure DEPLOY_HOST.' >&2; exit 1; }
+          [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo 'Configure DEPLOY_USER.' >&2; exit 1; }
+          test -n "$DEPLOY_SSH_KEY" || { echo 'Configure DEPLOY_SSH_KEY.' >&2; exit 1; }
+          test -n "$DEPLOY_KNOWN_HOSTS" || { echo 'Configure verified DEPLOY_KNOWN_HOSTS.' >&2; exit 1; }
+      - name: Apply tested image and migrations
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+          REVISION: ${{ inputs.revision }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          key_file="$RUNNER_TEMP/twoormore-deploy-key"
+          known_hosts="$RUNNER_TEMP/twoormore-deploy-known-hosts"
+          app_dir="/opt/twoormore/$TARGET_ENVIRONMENT"
+          remote_script="$app_dir/.deploy-component-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.sh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$key_file"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$known_hosts"
+          trap 'rm -f -- "$key_file" "$known_hosts"' EXIT
+          ssh_options=(-i "$key_file" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$known_hosts" -o ConnectTimeout=15)
+          scp "${ssh_options[@]}" deploy/deploy-component.sh "$DEPLOY_USER@$DEPLOY_HOST:$remote_script"
+          # Expand validated environment/SHA and GitHub-owned identifiers before SSH.
+          # shellcheck disable=SC2029
+          printf '%s\n' "$GHCR_TOKEN" | ssh "${ssh_options[@]}" "$DEPLOY_USER@$DEPLOY_HOST" "chmod 700 '$remote_script' && mv -f -- '$remote_script' '$app_dir/deploy-component.sh' && cd '$app_dir' && GHCR_USER='$GITHUB_ACTOR' bash ./deploy-component.sh api 'ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/twoormore-api:$REVISION' 'ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/twoormore-api-migrate:$REVISION'"

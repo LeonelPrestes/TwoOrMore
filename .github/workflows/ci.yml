@@ -1,0 +1,123 @@
+name: Backend CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: TypeScript, tests, integration and containers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4-alpine
+        env:
+          POSTGRES_DB: twoormore_ci
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci-only-ephemeral-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d twoormore_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:7-bookworm
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      AUTH_TEST_DATABASE_URL: postgresql://ci:ci-only-ephemeral-password@127.0.0.1:5432/twoormore_ci
+      AUTH_TEST_REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:integration
+      - run: npm run build
+      - name: Build API and migration images
+        run: |
+          docker build --platform linux/amd64 --provenance=false --sbom=false --target runtime --tag twoormore-api:ci .
+          docker build --platform linux/amd64 --provenance=false --sbom=false --target migrate --tag twoormore-api-migrate:ci .
+      - name: Validate deployment, database roles and alert rules
+        run: |
+          LOCAL_RELEASE_TAG=ci node scripts/prepare-environment.mjs staging --local
+          node scripts/check-infrastructure.mjs staging --containers
+      - name: Clean isolated deployment resources
+        if: always()
+        run: |
+          if [ -f deploy/environments/staging/.env ]; then
+            docker compose --env-file deploy/environments/staging/.env --env-file deploy/environments/staging/images.env -f deploy/compose.yaml down --volumes --remove-orphans
+          fi
+
+  publish:
+    name: Publish tested images to GHCR
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      revision: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Publish commit-tagged API and migrator
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          for target in runtime migrate; do
+            image="$registry/twoormore-api:$GITHUB_SHA"
+            if [ "$target" = migrate ]; then image="$registry/twoormore-api-migrate:$GITHUB_SHA"; fi
+            # Re-running CI preserves a previously published full-commit tag.
+            if docker manifest inspect "$image" >/dev/null 2>&1; then
+              printf 'Image for %s already exists; preserving it.\n' "$target"
+              continue
+            fi
+            docker build --platform linux/amd64 --provenance=false --sbom=false --target "$target" --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image" .
+            docker push "$image"
+          done
+
+  staging:
+    name: Deploy staging
+    needs: publish
+    if: vars.STAGING_DEPLOY_ENABLED == 'true'
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      revision: ${{ needs.publish.outputs.revision }}
+    secrets: inherit

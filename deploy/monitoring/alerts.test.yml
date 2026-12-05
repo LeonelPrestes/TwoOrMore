@@ -1,0 +1,27 @@
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'probe_success{job="application-probes",instance="http://api:3333/health/ready"}'
+        values: '0x12'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ApplicationUnavailable
+        exp_alerts:
+          - exp_labels: {job: application-probes, instance: 'http://api:3333/health/ready', severity: critical}
+            exp_annotations:
+              summary: 'Endpoint indisponível: http://api:3333/health/ready'
+              description: 'A sonda de disponibilidade falhou por pelo menos um minuto.'
+  - interval: 15s
+    input_series:
+      - series: 'probe_success{job="application-probes",instance="http://api:3333/health/ready"}'
+        values: '1x24'
+      - series: 'up{job="application-probes",instance="http://api:3333/health/ready"}'
+        values: '1x24'
+      - series: 'probe_duration_seconds{job="application-probes",instance="http://api:3333/health/ready"}'
+        values: '0.1x24'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: ApplicationUnavailable, exp_alerts: []}
+      - {eval_time: 5m, alertname: MonitoringTargetMissing, exp_alerts: []}
+      - {eval_time: 5m, alertname: ApplicationProbeSlow, exp_alerts: []}

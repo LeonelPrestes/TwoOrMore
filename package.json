@@ -50,6 +50,11 @@
     "resend": "^6.41.0",
     "zod": "^4.6.7"
   },
+  "overrides": {
+    "@esbuild-kit/core-utils": {
+      "esbuild": "0.25.12"
+    }
+  },
   "devDependencies": {
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
